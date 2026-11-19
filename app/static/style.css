@@ -136,3 +136,51 @@ main { padding: 20px 28px 60px; max-width: 1180px; margin: 0 auto; }
 
 .hint { color: var(--muted); font-size: 12px; }
 .empty p { color: var(--muted); margin: 0; }
+
+/* --- navigation ---------------------------------------------------------- */
+.nav { display: flex; gap: 6px; margin-bottom: 12px; }
+.nav a {
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 13px;
+  padding: 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+.nav a:hover { color: var(--text); border-color: var(--accent); }
+.nav a.active { color: var(--accent); border-color: var(--accent); }
+
+/* --- recovery verification ------------------------------------------------ */
+.field-row { display: flex; gap: 12px; align-items: center; margin: 10px 0; flex-wrap: wrap; }
+.field-row label { color: var(--muted); font-size: 13px; }
+.field-row select {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 8px 10px;
+  font-size: 13px;
+  max-width: 100%;
+}
+.field-row .checkbox { display: flex; gap: 8px; align-items: center; cursor: pointer; }
+
+.steps { margin: 10px 0; padding-left: 22px; font-size: 13px; }
+.steps li { margin: 4px 0; }
+
+.status-run-running { border-color: var(--accent); color: var(--accent); }
+.status-run-passed { border-color: var(--ok); color: var(--ok); }
+.status-run-failed { border-color: var(--bad); color: var(--bad); }
+
+.logex { margin-top: 10px; }
+.logex summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+.logex pre {
+  background: #0b0f14;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 10px 12px;
+  font-size: 11px;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}

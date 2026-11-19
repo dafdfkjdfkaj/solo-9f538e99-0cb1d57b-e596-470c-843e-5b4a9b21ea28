@@ -39,6 +39,25 @@ class Settings:
     refused_wait_seconds: float
     # Abandoned active drills are cleaned up after this many seconds.
     drill_ttl_seconds: float
+    # --- Recovery verification (PITR drill) -------------------------------
+    # Directory holding the physical base backup (base/) and manifest.json.
+    backup_dir: str
+    # Directory holding the live cluster's WAL archive (read-only source).
+    wal_archive_dir: str
+    # Scratch directory for the isolated throwaway instance. A fixed path so
+    # a leftover instance can be found and cleaned after a service restart.
+    recovery_work_dir: str
+    # Bin directory of the PostgreSQL 16 installation used for the throwaway
+    # instance (must match the base backup's major version).
+    recovery_pg_bin: str
+    # Port of the throwaway instance (unix socket only, inside the work dir).
+    recovery_instance_port: int
+    # How long to wait for the throwaway instance to reach the restore point.
+    recovery_ready_timeout_seconds: float
+    # Overall budget for one verification run.
+    recovery_verify_timeout_seconds: float
+    # How long to wait for the throwaway instance to stop.
+    recovery_stop_timeout_seconds: float
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -52,6 +71,18 @@ class Settings:
             release_wait_seconds=_float_env("RELEASE_WAIT_SECONDS", 10.0),
             refused_wait_seconds=_float_env("REFUSED_WAIT_SECONDS", 2.0),
             drill_ttl_seconds=_float_env("DRILL_TTL_SECONDS", 1800.0),
+            backup_dir=os.environ.get("BACKUP_DIR", "/backup"),
+            wal_archive_dir=os.environ.get("WAL_ARCHIVE_DIR", "/walarchive"),
+            recovery_work_dir=os.environ.get(
+                "RECOVERY_WORK_DIR", "/tmp/recovery-verify"
+            ),
+            recovery_pg_bin=os.environ.get(
+                "RECOVERY_PG_BIN", "/usr/lib/postgresql/16/bin"
+            ),
+            recovery_instance_port=_int_env("RECOVERY_INSTANCE_PORT", 54329),
+            recovery_ready_timeout_seconds=_float_env("RECOVERY_READY_TIMEOUT", 60.0),
+            recovery_verify_timeout_seconds=_float_env("RECOVERY_VERIFY_TIMEOUT", 150.0),
+            recovery_stop_timeout_seconds=_float_env("RECOVERY_STOP_TIMEOUT", 30.0),
         )
 
 

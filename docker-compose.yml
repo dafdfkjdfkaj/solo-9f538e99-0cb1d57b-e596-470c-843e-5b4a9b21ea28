@@ -1,6 +1,22 @@
 services:
   db:
-    image: postgres:16-alpine
+    image: postgres:16
+    # 入口包装：先把 WAL 归档目录 chown 给 postgres，再走官方 entrypoint。
+    entrypoint: ["/bin/sh", "/db-init/entrypoint-wrapper.sh"]
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - archive_mode=on
+      # 原子归档（先写临时文件再改名）并放开读权限，
+      # web 容器（非 root）才能复制归档做恢复验证。
+      - -c
+      - archive_command=cp %p /walarchive/.%f.tmp && mv /walarchive/.%f.tmp /walarchive/%f && chmod 0644 /walarchive/%f
+      - -c
+      - archive_timeout=60
+      - -c
+      - hba_file=/db-init/pg_hba.conf
     environment:
       POSTGRES_USER: drill
       POSTGRES_PASSWORD: drill
@@ -12,22 +28,57 @@ services:
       retries: 30
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - walarchive:/walarchive
+      - ./db:/db-init:ro
+
+  # 一次性服务：生成物理基础备份 + WAL 归档 + 两个命名恢复点 + 误写。
+  # 重复启动幂等（manifest 已存在则跳过）；重置用 docker compose down -v。
+  backup:
+    image: postgres:16
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      PGUSER: drill
+      PGPASSWORD: drill
+      PGDATABASE: drill
+    volumes:
+      - pgbackup:/backup
+      - walarchive:/walarchive
+      - ./backup/provision.sh:/provision.sh:ro
+    command: ["sh", "/provision.sh"]
 
   web:
     build: .
     depends_on:
       db:
         condition: service_healthy
+      backup:
+        condition: service_completed_successfully
     environment:
       DATABASE_URL: postgresql://drill:drill@db:5432/drill
       DRILL_SESSION_PREFIX: lockdrill
       BLOCK_CONFIRM_SECONDS: "8"
       RELEASE_WAIT_SECONDS: "10"
       DRILL_TTL_SECONDS: "1800"
+      BACKUP_DIR: /backup
+      WAL_ARCHIVE_DIR: /walarchive
+      RECOVERY_WORK_DIR: /tmp/recovery-verify
+      RECOVERY_PG_BIN: /usr/lib/postgresql/16/bin
+      RECOVERY_VERIFY_TIMEOUT: "150"
+      RECOVERY_READY_TIMEOUT: "60"
       LOG_LEVEL: INFO
+    volumes:
+      # 只读挂载：验证一律复制到临时目录后进行，绝不动原始备份与归档。
+      - pgbackup:/backup:ro
+      - walarchive:/walarchive:ro
     ports:
       - "8000:8000"
     stop_grace_period: 30s
 
 volumes:
   pgdata:
+  pgbackup:
+  walarchive:

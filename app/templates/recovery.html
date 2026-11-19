@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>恢复验证 · PostgreSQL 演练台</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <nav class="nav">
+    <a href="/">行锁演练</a>
+    <a href="/recovery" class="active">恢复验证</a>
+  </nav>
+  <h1>恢复验证（PITR 演练）</h1>
+  <p class="sub">从物理基础备份 + WAL 归档，在隔离的临时实例中重放到误写前的恢复点，确认备份真的能恢复，并读出当时的部署计数。</p>
+</header>
+
+<main>
+{% if error %}<div class="banner banner-error" role="alert">{{ error }}</div>{% endif %}
+{% if message %}<div class="banner banner-ok" role="status">{{ message }}</div>{% endif %}
+{% if manifest_error %}<div class="banner banner-warn" role="status">{{ manifest_error }}</div>{% endif %}
+
+{% if manifest %}
+<section class="panel">
+  <h2>备份资产</h2>
+  <dl class="kv">
+    <dt>基础备份</dt><dd class="mono">{{ manifest.base_backup }}（生成于 {{ manifest.created_at or '未知时间' }}）</dd>
+    <dt>WAL 归档</dt>
+    <dd class="mono">
+      {% if archive_files is not none %}{{ archive_files }} 个文件{% else %}不可读{% endif %}
+      · 段大小 {{ (manifest.wal_segment_size / 1024 / 1024) | round(0) | int }}MB
+      {% if manifest.final_segment %}· 已归档至 {{ manifest.final_segment }}{% endif %}
+    </dd>
+    <dt>线上当前计数</dt>
+    <dd>
+      {% if live_count %}<span class="tag tag-bad">{{ live_count.value }}</span>
+      <span class="hint">第二个恢复点之后又提交了一次更新（误写），线上为该值</span>
+      {% else %}<span class="hint">读不到（deploy_count 表不存在或数据库不可用）</span>{% endif %}
+    </dd>
+  </dl>
+  <table class="tbl" style="margin-top:12px">
+    <thead><tr><th>恢复点</th><th>LSN</th><th>该点应有的部署计数</th></tr></thead>
+    <tbody>
+    {% for p in manifest.restore_points %}
+      <tr>
+        <td class="mono">{{ p.name }}</td>
+        <td class="mono">{{ p.lsn }}</td>
+        <td><span class="tag tag-ok">{{ p.expected_count }}</span></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="panel">
+  <h2>发起验证</h2>
+  <p class="hint" style="margin-top:0">
+    每次验证都从<strong>原备份</strong>全新复制一份，在隔离的临时实例中重放 WAL；
+    确认停在所选恢复点并从该实例读出演练计数后才判定通过。
+    一次只运行一项验证，行锁演练不受影响；验证结束（或服务重启）后临时实例会被清理。
+  </p>
+  <form method="post" action="/recovery/verify" id="verify-form">
+    <div class="field-row">
+      <label for="point">恢复点</label>
+      <select name="point" id="point">
+        {% for p in manifest.restore_points %}
+        <option value="{{ p.name }}">{{ p.name }}（{{ p.lsn }}，计数应为 {{ p.expected_count }}）</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field-row">
+      <label class="checkbox">
+        <input type="checkbox" name="simulate_missing" value="1" id="simulate-missing">
+        模拟缺少到达该点所需的 WAL 段（只删临时副本中的段，真实归档不受影响）
+      </label>
+    </div>
+    <div class="field-row">
+      <button type="submit" class="btn btn-primary" id="verify-btn">开始验证</button>
+      <span class="hint" id="verify-hint"></span>
+    </div>
+  </form>
+</section>
+
+<section class="panel" id="run-panel" {% if not run %}style="display:none"{% endif %}
+         data-run-id="{{ run.id if run else '' }}" data-status="{{ run.status if run else '' }}">
+  <div class="panel-head">
+    <h2>验证过程</h2>
+    <span class="status status-run-{{ run.status if run else 'idle' }}" id="run-status">{{ run.status if run else '' }}</span>
+  </div>
+  <p class="meta" id="run-meta">
+    {% if run %}恢复点 <span class="mono">{{ run.point }}</span>{% if run.simulate_missing_wal %} · 模拟缺档{% endif %}
+    · 开始于 <span class="mono">{{ run.started_at }}</span>{% endif %}
+  </p>
+  <ol class="steps" id="run-steps">
+    {% if run %}{% for st in run.steps %}<li><span class="mono small">{{ st.ts }}</span> {{ st.text }}</li>{% endfor %}{% endif %}
+  </ol>
+  <div id="run-result">
+  {% if run and run.status != 'running' %}
+    <section class="verdict {{ 'verdict-ok' if run.status == 'passed' else 'verdict-bad' }}">
+      <h3>{{ '通过' if run.status == 'passed' else '未通过' }}</h3>
+      {% if run.reason %}<p class="verdict-text">{{ run.reason }}</p>{% endif %}
+      {% if run.result %}
+      <dl class="kv">
+        <dt>演练计数</dt><dd class="mono">{{ run.result.count if run.result.count is not none else '—' }}（该点应有 {{ run.result.expected_count }}）</dd>
+        <dt>实际重放位置</dt><dd class="mono">{{ run.result.replay_lsn or '—' }}</dd>
+        <dt>恢复点 LSN</dt><dd class="mono">{{ run.result.point_lsn }}</dd>
+        <dt>停在恢复点</dt><dd>{{ '是（恢复已暂停于目标点）' if run.result.paused else '否' }}</dd>
+      </dl>
+      {% if run.result.log_excerpt %}
+      <details class="logex"><summary>临时实例日志（末尾）</summary><pre class="mono">{{ run.result.log_excerpt }}</pre></details>
+      {% endif %}
+      {% endif %}
+    </section>
+  {% endif %}
+  </div>
+</section>
+{% else %}
+<section class="panel empty">
+  <p>备份资产尚未生成，无法验证。用 <span class="mono">docker compose up --build</span> 启动整套服务后，
+  backup 服务会自动生成基础备份、WAL 归档和两个恢复点。</p>
+</section>
+{% endif %}
+</main>
+
+<script src="/static/recovery.js"></script>
+</body>
+</html>

@@ -15,7 +15,14 @@ from fastapi.templating import Jinja2Templates
 
 from .config import settings
 from .db import connect, ensure_schema
-from .drill import DrillError, store
+from .drill import DrillError, iso, store
+from .recovery import (
+    RecoveryBusy,
+    RecoveryError,
+    archive_file_count,
+    load_manifest,
+    verifier,
+)
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -57,14 +64,24 @@ async def lifespan(_app: FastAPI):
                 logger.info("terminated %s orphaned drill session(s)", len(rows))
     except Exception:
         logger.exception("could not clean up orphaned drill sessions")
+    # A leftover throwaway instance from a verification interrupted by a
+    # restart (or crash) must be removed before any new verification starts
+    # again from the original backup.
+    try:
+        if verifier.preclean():
+            logger.info("cleaned up leftover recovery-verification instance")
+    except Exception:
+        logger.exception("could not clean up leftover recovery instance")
     try:
         yield
     finally:
         logger.info("shutting down: releasing drill sessions")
         store.shutdown()
+        logger.info("shutting down: cleaning up recovery-verification instance")
+        verifier.shutdown()
 
 
-app = FastAPI(title="PostgreSQL 行锁演练台", lifespan=lifespan)
+app = FastAPI(title="PostgreSQL 演练台", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), name="static")
 
 
@@ -213,3 +230,95 @@ async def healthz() -> JSONResponse:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
     active = store.active()
     return JSONResponse({"ok": True, "active_drill_id": active.id if active else None})
+
+
+# ---------------------------------------------------------------------------
+# Recovery verification (PITR drill)
+# ---------------------------------------------------------------------------
+
+
+def _live_deploy_count() -> dict[str, Any] | None:
+    """Current deploy count in the live database (the post-miswrite value)."""
+    try:
+        with connect(application_name="lockdrill:recovery", autocommit=True) as conn:
+            row = conn.execute(
+                "SELECT value, updated_at FROM deploy_count WHERE id = 1"
+            ).fetchone()
+    except Exception:
+        return None
+    if row is None:
+        return None
+    return {"value": row["value"], "updated_at": iso(row["updated_at"])}
+
+
+def _render_recovery(
+    request: Request,
+    *,
+    message: str | None = None,
+    error: str | None = None,
+    status_code: int = 200,
+) -> HTMLResponse:
+    manifest = None
+    manifest_error = None
+    try:
+        manifest = load_manifest()
+    except RecoveryError as exc:
+        manifest_error = str(exc)
+    run = verifier.current_or_last()
+    context: dict[str, Any] = {
+        "request": request,
+        "manifest": manifest.summary() if manifest else None,
+        "manifest_error": manifest_error,
+        "archive_files": archive_file_count(),
+        "live_count": _live_deploy_count(),
+        "run": run.snapshot() if run else None,
+        "message": message,
+        "error": error,
+    }
+    return templates.TemplateResponse(
+        request, "recovery.html", context, status_code=status_code
+    )
+
+
+@app.get("/recovery", response_class=HTMLResponse)
+async def recovery_page(request: Request) -> HTMLResponse:
+    return _render_recovery(request)
+
+
+@app.post("/recovery/verify", response_class=HTMLResponse)
+async def recovery_verify_form(
+    request: Request,
+    point: str = Form(...),
+    simulate_missing: str | None = Form(None),
+) -> HTMLResponse:
+    """Synchronous (no-JS) path: run the verification and render the result."""
+    try:
+        run = verifier.start(point, simulate_missing is not None)
+    except RecoveryError as exc:
+        return _render_recovery(request, error=str(exc), status_code=exc.status_code)
+    verifier.wait(run.id, timeout=settings.recovery_verify_timeout_seconds + 60)
+    return _render_recovery(request)
+
+
+@app.post("/api/recovery/verify", response_class=JSONResponse)
+async def api_recovery_verify(
+    point: str = Form(...), simulate_missing: str | None = Form(None)
+) -> JSONResponse:
+    try:
+        run = verifier.start(point, simulate_missing is not None)
+    except RecoveryBusy as exc:
+        return JSONResponse(
+            {"ok": False, "error": str(exc), "kind": "RecoveryBusy"}, status_code=409
+        )
+    except RecoveryError as exc:
+        return JSONResponse(
+            {"ok": False, "error": str(exc), "kind": type(exc).__name__},
+            status_code=exc.status_code,
+        )
+    return JSONResponse({"ok": True, "run": run.snapshot()})
+
+
+@app.get("/api/recovery/status", response_class=JSONResponse)
+async def api_recovery_status() -> JSONResponse:
+    run = verifier.current_or_last()
+    return JSONResponse({"ok": True, "run": run.snapshot() if run else None})
